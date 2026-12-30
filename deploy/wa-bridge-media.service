@@ -1,0 +1,61 @@
+[Unit]
+Description=WhatsApp bridge media worker (offline: transcripts, document text, preview pictures)
+After=wa-bridge.service
+RequiresMountsFor=/var/lib/wa-bridge
+
+[Service]
+Type=simple
+User=wabridge
+Group=wabridge
+Environment=WA_BRIDGE_DATA=/var/lib/wa-bridge
+ExecStart=/usr/local/bin/wa-bridge media-worker --threads 6
+Restart=always
+RestartSec=30
+
+# A background job: it yields to everything else on the machine.
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=600%
+MemoryMax=3G
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# No network of any kind: the speech model is a folder on disk and every
+# converter (ffmpeg, poppler) runs locally. Nothing it reads leaves the
+# machine.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# It reads the original attachments and the imported ones, writes the log,
+# its preview pictures and its own log, and clears request files. It can
+# never reach the WhatsApp session keys, the connector tokens or the send
+# socket.
+ReadOnlyPaths=/var/lib/wa-bridge /opt/wa-bridge
+ReadWritePaths=/var/lib/wa-bridge/db /var/lib/wa-bridge/logs /var/lib/wa-bridge/derived /var/lib/wa-bridge/media-requests
+InaccessiblePaths=/var/lib/wa-bridge/session /var/lib/wa-bridge/sock /var/lib/wa-bridge/mcp -/srv/wa-bridge-outbox
+
+StandardOutput=append:/var/lib/wa-bridge/logs/media.log
+StandardError=append:/var/lib/wa-bridge/logs/media.log
+
+[Install]
+WantedBy=multi-user.target

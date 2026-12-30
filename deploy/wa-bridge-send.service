@@ -1,0 +1,55 @@
+[Unit]
+Description=WhatsApp bridge send connector for Claude (text and files, each one approved by the owner, loopback only)
+After=wa-bridge.service
+Wants=wa-bridge.service
+RequiresMountsFor=/var/lib/wa-bridge
+
+[Service]
+Type=simple
+User=wabridge
+Group=wabridge
+Environment=WA_BRIDGE_DATA=/var/lib/wa-bridge
+ExecStart=/usr/local/bin/wa-bridge send-mcp --listen 127.0.0.1:8711
+Restart=always
+RestartSec=10
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=128M
+
+# The send connector only passes approved requests to the bridge's socket;
+# the bridge runs every check, reads any file itself and holds the keys. This process cannot read
+# the session keys, the message log, the imports, the media or the
+# send-out folder, and cannot
+# reach the internet: only loopback, where Cloudflare's tunnel connects.
+ReadOnlyPaths=/var/lib/wa-bridge
+ReadWritePaths=/var/lib/wa-bridge/sock /var/lib/wa-bridge/logs
+InaccessiblePaths=/var/lib/wa-bridge/session /var/lib/wa-bridge/import /var/lib/wa-bridge/media /var/lib/wa-bridge/db -/var/lib/wa-bridge/derived -/var/lib/wa-bridge/media-requests -/srv/wa-bridge-outbox
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+StandardOutput=append:/var/lib/wa-bridge/logs/send-connector.log
+StandardError=append:/var/lib/wa-bridge/logs/send-connector.log
+
+[Install]
+WantedBy=multi-user.target

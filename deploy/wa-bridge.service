@@ -1,0 +1,53 @@
+[Unit]
+Description=WhatsApp bridge: log of the owner's personal and work accounts; sends only messages and files the owner approved
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/wa-bridge
+
+[Service]
+Type=simple
+User=wabridge
+Group=wabridge
+Environment=WA_BRIDGE_DATA=/var/lib/wa-bridge
+ExecStart=/usr/local/bin/wa-bridge run
+Restart=always
+RestartSec=30
+
+# Private by default: files 0600, folders 0700, owned by wabridge.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/wa-bridge
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=768M
+
+# Files the owner approves for sending are read from the send-out folder
+# /srv/wa-bridge-outbox (owned by the PC owner, group wabridge, mode 2750). The
+# bridge only reads it: ProtectSystem=strict keeps it read-only here, and
+# the bridge refuses links, hard links, folders and files the owner does not own.
+
+# Logs stay inside the encrypted folder, not in the journal (the owner's account may be in
+# the adm group and can read the journal).
+StandardOutput=append:/var/lib/wa-bridge/logs/bridge.log
+StandardError=append:/var/lib/wa-bridge/logs/bridge.log
+
+[Install]
+WantedBy=multi-user.target

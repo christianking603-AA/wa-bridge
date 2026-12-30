@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Passphrase mode only: after a reboot the owner runs `sudo wa-bridge-unlock`,
+# types the passphrase, and the bridge starts again.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+[[ -e /dev/mapper/wabridge ]] || cryptsetup open /var/lib/wa-bridge.luks wabridge
+mountpoint -q /var/lib/wa-bridge || mount -o noatime /dev/mapper/wabridge /var/lib/wa-bridge
+systemctl start wa-bridge
+systemctl --no-pager --lines=0 status wa-bridge

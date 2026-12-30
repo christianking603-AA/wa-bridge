@@ -1,0 +1,55 @@
+[Unit]
+Description=WhatsApp bridge connector for Claude (read-only MCP with media, loopback only)
+After=wa-bridge.service
+RequiresMountsFor=/var/lib/wa-bridge
+
+[Service]
+Type=simple
+User=wabridge
+Group=wabridge
+Environment=WA_BRIDGE_DATA=/var/lib/wa-bridge
+ExecStart=/usr/local/bin/wa-bridge mcp --listen 127.0.0.1:8710
+Restart=always
+RestartSec=10
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=256M
+
+# The connector reads the message log and the media worker's preview
+# pictures, and nothing else. It can never reach the WhatsApp session keys,
+# the original attachments, the raw imports or the internet: only loopback,
+# where Cloudflare's tunnel connects to it. It cannot reach the send socket.
+# The one folder it writes besides its log is media-requests, where it asks
+# the media worker to handle an attachment first.
+ReadOnlyPaths=/var/lib/wa-bridge
+ReadWritePaths=/var/lib/wa-bridge/db /var/lib/wa-bridge/logs -/var/lib/wa-bridge/media-requests
+InaccessiblePaths=/var/lib/wa-bridge/session /var/lib/wa-bridge/import /var/lib/wa-bridge/media /var/lib/wa-bridge/sock -/srv/wa-bridge-outbox
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+StandardOutput=append:/var/lib/wa-bridge/logs/connector.log
+StandardError=append:/var/lib/wa-bridge/logs/connector.log
+
+[Install]
+WantedBy=multi-user.target
