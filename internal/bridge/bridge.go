@@ -22,6 +22,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -98,6 +99,11 @@ type Account struct {
 	mu        sync.Mutex
 	connected bool
 	lastEvent time.Time
+
+	// backfill (backfill.go)
+	lastAnswer   time.Time // latest on-demand history chunk
+	lastFullSync time.Time // latest chunk of the first sync
+	unanswered   int       // backfill requests since the last answer
 
 	// counters for progress lines (never content)
 	historyMsgs int64
@@ -345,6 +351,8 @@ func (a *Account) onHistory(ctx context.Context, v *events.HistorySync) {
 	if data == nil {
 		return
 	}
+	onDemand := data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND
+	a.noteHistory(onDemand)
 	convs := data.GetConversations()
 	var msgs, failed int
 	for _, conv := range convs {
@@ -361,6 +369,11 @@ func (a *Account) onHistory(ctx context.Context, v *events.HistorySync) {
 			}
 			a.onMessage(ctx, evt, "history")
 			msgs++
+		}
+		if onDemand {
+			// Older messages only: the chat's current state (unread count,
+			// mute, archive) in an on-demand chunk is not to be trusted.
+			continue
 		}
 		name := conv.GetName()
 		if name == "" {
@@ -383,7 +396,14 @@ func (a *Account) onHistory(ctx context.Context, v *events.HistorySync) {
 	a.historyMsgs += int64(msgs)
 	detail := fmt.Sprintf("type=%s chunk=%d progress=%d chats=%d messages=%d unparsed=%d",
 		data.GetSyncType().String(), data.GetChunkOrder(), data.GetProgress(), len(convs), msgs, failed)
-	a.st.Event(ctx, a.Name, "history-sync", detail)
+	// Backfill answers are logged apart, so "history-quiet" (wait before a
+	// restart) only waits for the first sync; a backfill answer lost in a
+	// restart is simply asked for again.
+	kind := "history-sync"
+	if onDemand {
+		kind = "history-backfill"
+	}
+	a.st.Event(ctx, a.Name, kind, detail)
 	a.log.Printf("[%s] history sync: %s (total so far %d)", a.Name, detail, a.historyMsgs)
 }
 

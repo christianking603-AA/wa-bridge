@@ -7,19 +7,25 @@ voice note and file, and lets Claude:
 - **read** your WhatsApp: unanswered chats, history, search, and the
   contents of attachments (voice notes and videos are transcribed, PDFs and
   Office files are read, photos are shown), and
-- **send** a text or a file, but only one at a time, only when you ask in
-  the conversation, and only after Claude has shown you exactly what will
-  go out and to whom.
+- **send** a text or a file, start a chat with a new number, or create a
+  group, but only one at a time, only when you ask in the conversation,
+  and only after Claude has shown you exactly what will go out and to whom.
+
+It also reaches further back than WhatsApp's first sync: it can ask your
+own phone for older messages chat by chat, and import WhatsApp's own
+"Export chat" files (see "Getting older history").
 
 Nothing is ever sent on a schedule or by itself. It uses
 [whatsmeow](https://github.com/tulir/whatsmeow) and SQLite, and runs on one
-Linux PC (Ubuntu or similar, with systemd). Two numbers are supported,
-called `personal` and `work`; link one or both.
+always-on computer: a Linux PC (Ubuntu or similar, with systemd), or a Mac
+(scripts included but **not yet tested on a real Mac**, see
+[docs/mac.md](docs/mac.md)). Two numbers are supported, called `personal`
+and `work`; link one or both.
 
 Setting it up takes about an hour, most of it waiting for WhatsApp's
 history sync. You need sudo on the PC, your phone, and a way to publish two
 HTTPS addresses for Claude (see [docs/connecting-claude.md](docs/connecting-claude.md)).
-On a Mac, read [docs/mac.md](docs/mac.md) first: it does not run there yet.
+The steps below are for Linux; on a Mac follow [docs/mac.md](docs/mac.md).
 
 ## What it guarantees
 
@@ -28,11 +34,13 @@ On a Mac, read [docs/mac.md](docs/mac.md) first: it does not run there yet.
   notifications to your phone, and blue ticks and last seen stay exactly as
   your phone sets them. After pairing, check that your phone still notifies.
 - **One send call, nowhere else.** `internal/safety` parses every Go file
-  and fails the build on any call that transmits, except one `SendMessage`
-  and one `Upload` (for an approved file) in `internal/sender/whatsapp.go`.
-  Reactions, edits, deletes, read receipts, presence, typing, profile,
-  group and privacy changes, and logout are forbidden everywhere. A
-  negative-control test proves the audit catches each one.
+  and fails the build on any call that transmits, except one `SendMessage`,
+  one `Upload` (for an approved file) and one `CreateGroup` (for an
+  approved group) in `internal/sender/whatsapp.go`, and one history request
+  to your own phone in `internal/bridge/backfill.go`. Reactions, edits,
+  deletes, read receipts, presence, typing, profile, privacy and group
+  changes (leaving, adding, removing, renaming), and logout are forbidden
+  everywhere. A negative-control test proves the audit catches each one.
 - **Private.** It runs as its own system user, `wabridge`. Its folder
   `/var/lib/wa-bridge` is an encrypted LUKS2 container, mode 0700: your own
   account, and any AI agent running as you, cannot read the session keys,
@@ -140,8 +148,23 @@ Sending is **off** until you switch it on:
 sudo -u wabridge /usr/local/bin/wa-bridge sending on
 ```
 
-`sending off` stops it again at once, and `sending status` shows the switch
-and the latest requests.
+`sending off` stops it again at once, and `sending status` shows the
+switches and the latest requests.
+
+Starting chats with new numbers and creating groups has a second switch,
+also off until you turn it on (sending must be on too):
+
+```bash
+sudo -u wabridge /usr/local/bin/wa-bridge sending new-chats on
+```
+
+### 8. Older history (optional, recommended)
+
+```bash
+sudo -u wabridge /usr/local/bin/wa-bridge backfill on
+```
+
+See "Getting older history" below.
 
 ## Using it
 
@@ -156,6 +179,11 @@ the send connector's tools to **ask every time** in Claude.
 To send a file of your own, drop it in `~/wa-bridge-outbox` and ask Claude
 to send it. Claude can also forward an attachment already in your
 WhatsApp, for example "forward the PDF Sam sent me to the site team".
+
+With new chats switched on: "message +44 7700 900123: hi, it's Sam from
+the site, about tomorrow" (Claude looks the number up first and shows you
+the name WhatsApp has for it), or "make a group called Kitchen job with
+Alex and Jo, and say welcome".
 
 ## Reading (read connector, 127.0.0.1:8710/mcp)
 
@@ -191,7 +219,9 @@ To redo attachments, for example after changing the speech model:
 ## Sending (send connector, 127.0.0.1:8711/send)
 
 Tools: `whatsapp_send_message` (text), `whatsapp_list_outbox_files` (read
-only) and `whatsapp_send_file`. The connector has no file or log access: it
+only), `whatsapp_send_file`, and for new chats and groups
+`whatsapp_lookup_number` (sends nothing), `whatsapp_start_chat` and
+`whatsapp_create_group`. The connector has no file or log access: it
 passes each request over a local socket to the bridge, which checks it and
 sends. Checks, all in `internal/sender`:
 
@@ -222,8 +252,71 @@ Files:
   recording can go as a voice note. Audio and voice notes cannot carry a
   caption. Stickers are not sent.
 
+New chats and groups (second switch, off by default):
+
+- **Looking a number up** asks WhatsApp's directory whether it has
+  WhatsApp. The number's owner sees nothing. At most 20 a day per number.
+- **A first message to a new number** needs the chat id from the lookup;
+  the bridge looks the number up again and refuses if it changed, so the
+  message goes to the number you were shown. Text only; at most 5 new
+  chats a day per number, and every ordinary check applies. After that it
+  is an ordinary chat.
+- **A new group** is made from people already in your direct chats (start
+  a chat with anyone new first), at most 20 members, a name of up to 25
+  characters (WhatsApp's limit), and an optional first message. At most 2
+  new groups a day per number, and the same group twice within 10 minutes
+  is refused. Each member gets WhatsApp's "you were added" notice. The
+  bridge never leaves, renames or changes a group afterwards.
+- WhatsApp is strict with linked devices that message strangers or create
+  groups. Keep it to people who expect to hear from you.
+
 Every request, sent or refused, is recorded without its text. A sent
 message is logged as yours and counts as your reply.
+
+## Getting older history
+
+When you link a number, your phone sends the bridge its history. Phones
+usually send about the last year, and less for very busy chats; the bridge
+asks for everything, but the phone decides. Two ways to go further back:
+
+**1. Ask the phone, chat by chat (backfill).** With `backfill on`, the
+bridge asks your phone for the 50 messages before the oldest one it has,
+one chat at a time, about every 12 seconds, starting with your most recent
+chats, the same request WhatsApp Desktop makes when you scroll up. It goes
+only to your own phone, never to a contact. A chat is finished when the
+phone twice answers with nothing older. Keep the phone online (on Wi-Fi
+and charging overnight is ideal); while it does not answer, the bridge
+waits and tries again every 10 minutes. It pauses during the first sync.
+
+```bash
+sudo -u wabridge /usr/local/bin/wa-bridge backfill status
+```
+
+shows chats finished and in progress, and the oldest message so far.
+`backfill off` stops it; `backfill restart` asks every chat again from the
+start. How far back a phone will go varies; years is common, but some
+phones only answer with what they have stored on the device.
+
+**2. Import "Export chat" files.** On the phone, open a chat, then More (or
+the chat name), Export chat, With media. Copy the .zip (or .txt) to the PC,
+then:
+
+```bash
+sudo -u wabridge /usr/local/bin/wa-bridge import-export --account personal --chat "Alex Rivera" - < ~/Downloads/WhatsApp\ Chat\ with\ Alex\ Rivera.zip
+```
+
+`--chat` takes the chat's exact name as Claude shows it, or its id.
+`--dry-run` shows what would be added. Only messages older than the oldest
+one the bridge already has for that chat are added, so nothing is
+doubled, and importing the same file twice changes nothing. Your own
+messages are recognised by your WhatsApp name; if the export writes you
+differently, add `--me "Your Name"`. Attachments in the zip are kept and
+the media worker reads and transcribes them. Dates are read as day/month
+or month/day from the file itself; if every date is ambiguous, add
+`--date-order dmy` (or `mdy`).
+
+Neither way can recover photos or voice notes that WhatsApp's servers no
+longer hold and the phone no longer has.
 
 ## Read and reply state
 
@@ -250,6 +343,7 @@ it again. No phone needs to be touched.
   db/bridge.db                 the log
   media/<account>/<kind>/<YYYY-MM>/     attachments
   media/<account>/sent/<YYYY-MM>/       copies of files you sent from here
+  media/<account>/export/<chat>/        attachments from imported "Export chat" files
   derived/<key>/               preview pictures from the media worker
   media-requests/              "handle this one next" notes from the read connector
   run/health.json              connection status, every minute
@@ -265,13 +359,17 @@ it again. No phone needs to be touched.
 
 `./scripts/build.sh` runs them all: the send-call audit and its negative
 control, read and reply state, chat names, every send check, the send-out
-folder's refusals, how each file kind goes out, the connectors' tools, and
-the media worker (with real files made by ffmpeg). `scripts/precheck.sh`
+folder's refusals, how each file kind goes out, number lookups, new chats
+and groups with their switch and limits, the backfill queue, iPhone and
+Android export files, the connectors' tools, and the media worker (with
+real files made by ffmpeg). `scripts/precheck.sh`
 checks without Go: no send calls, no em dashes, no phone numbers or emails.
 
-What the tests cannot cover: pairing, how far history sync reaches, your
-phone's read markers, notifications staying on, and how sent files look on
-the other person's phone. Check those yourself after setup.
+What the tests cannot cover, because they need a real phone and WhatsApp's
+servers: pairing, how far history sync and backfill reach, your phone's
+read markers, notifications staying on, how sent files look on the other
+person's phone, and creating a real group or first message. The Mac
+scripts have not been run on a Mac. Check these yourself after setup.
 
 ## Limits to know
 

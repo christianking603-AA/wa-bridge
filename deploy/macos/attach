@@ -1,0 +1,14 @@
+#!/bin/bash
+# Attaches the encrypted disk image at boot (keychain mode). Runs as root
+# from the LaunchDaemon com.wabridge.attach. UNTESTED ON A REAL MAC.
+set -u
+IMG="/Library/Application Support/wa-bridge/wa-bridge.sparsebundle"
+MNT=/var/lib/wa-bridge
+[[ "$(cat /usr/local/libexec/wa-bridge/unlock-mode 2>/dev/null)" == keychain ]] || exit 0
+[[ -d "$MNT/db" ]] && exit 0
+for i in $(seq 1 30); do
+  KEY="$(security find-generic-password -s wa-bridge-volume -a wabridge -w /Library/Keychains/System.keychain 2>/dev/null)" && break
+  sleep 2
+done
+[[ -n "${KEY:-}" ]] || { echo "wa-bridge attach: key not found in the System keychain"; exit 1; }
+printf '%s' "$KEY" | hdiutil attach -quiet -stdinpass -nobrowse -owners on -mountpoint "$MNT" "$IMG"

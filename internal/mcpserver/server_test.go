@@ -241,8 +241,8 @@ func TestSendConnector(t *testing.T) {
 	}
 	_, out := callPath(t, ts, "/send", tok, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	tools := out["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 3 {
-		t.Fatalf("send connector must have three tools (text, list files, send file), has %d", len(tools))
+	if len(tools) != 6 {
+		t.Fatalf("send connector must have six tools (text, list files, send file, lookup, start chat, create group), has %d", len(tools))
 	}
 	tl := tools[0].(map[string]any)
 	ann := tl["annotations"].(map[string]any)
@@ -340,5 +340,70 @@ func TestSendConnectorFiles(t *testing.T) {
 	}
 	if len(got) != n {
 		t.Fatalf("bad requests reached the bridge: %d", len(got)-n)
+	}
+}
+
+func TestSendConnectorNewChats(t *testing.T) {
+	var got []sender.Request
+	ts, tok := setupSend(t, func(_ context.Context, r sender.Request) (sender.Result, error) {
+		got = append(got, r)
+		switch r.Op {
+		case "lookup":
+			return sender.Result{Status: "ok", Lookup: &sender.Lookup{Phone: "+447700900123", OnWhatsApp: true, ChatJID: "777@lid", BusinessName: "Rivera Plumbing"}}, nil
+		case "new_group":
+			return sender.Result{Status: "created", ChatJID: "120363001@g.us", ChatName: r.GroupName, Members: len(r.Members), MsgID: "OUT3"}, nil
+		}
+		return sender.Result{Status: "sent", MsgID: "OUT2", SentAt: time.Now().Unix(), ChatName: "Rivera Plumbing"}, nil
+	})
+	_, out := callPath(t, ts, "/send", tok, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	ann := map[string]map[string]any{}
+	for _, x := range out["result"].(map[string]any)["tools"].([]any) {
+		tl := x.(map[string]any)
+		ann[tl["name"].(string)] = tl["annotations"].(map[string]any)
+	}
+	if a := ann["whatsapp_lookup_number"]; a == nil || a["readOnlyHint"] != true {
+		t.Fatalf("lookup sends nothing: %v", a)
+	}
+	for _, n := range []string{"whatsapp_start_chat", "whatsapp_create_group"} {
+		if a := ann[n]; a == nil || a["destructiveHint"] != true || a["readOnlyHint"] != false {
+			t.Fatalf("%s must ask: %v", n, a)
+		}
+	}
+	call := func(name, args string) (string, bool) {
+		_, out := callPath(t, ts, "/send", tok, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"`+name+`","arguments":`+args+`}}`)
+		res := out["result"].(map[string]any)
+		return res["content"].([]any)[0].(map[string]any)["text"].(string), res["isError"].(bool)
+	}
+	text, isErr := call("whatsapp_lookup_number", `{"account":"work","phone":"+44 7700 900123"}`)
+	if isErr || !strings.Contains(text, `"chat_jid":"777@lid"`) || !strings.Contains(text, "Rivera Plumbing") {
+		t.Fatalf("lookup: %q", text)
+	}
+	text, isErr = call("whatsapp_start_chat", `{"account":"work","phone":"+44 7700 900123","chat_jid":"777@lid","text":"Hello"}`)
+	if isErr || !strings.HasPrefix(text, "Sent from work to Rivera Plumbing") {
+		t.Fatalf("start chat: %q", text)
+	}
+	if l := got[len(got)-1]; l.Op != "new_chat" || l.Phone != "+44 7700 900123" || l.ChatJID != "777@lid" || l.Text != "Hello" {
+		t.Fatalf("start chat request: %+v", l)
+	}
+	text, isErr = call("whatsapp_create_group", `{"account":"work","group_name":"Kitchen job","members":["900@lid","901@lid"],"text":"Welcome"}`)
+	if isErr || !strings.Contains(text, `Created the group "Kitchen job" on work with 2 member(s)`) {
+		t.Fatalf("create group: %q", text)
+	}
+	if l := got[len(got)-1]; l.Op != "new_group" || len(l.Members) != 2 || l.Text != "Welcome" {
+		t.Fatalf("group request: %+v", l)
+	}
+	n := len(got)
+	for name, args := range map[string]string{
+		"whatsapp_send_message":  `{"account":"work","chat_jid":"900@lid","chat_name":"Alex","text":"hi","phone":"+447700900123"}`,
+		"whatsapp_lookup_number": `{"account":"work","phone":"+447700900123","text":"hi"}`,
+		"whatsapp_start_chat":    `{"account":"work","phone":"+447700900123","chat_jid":"777@lid","text":"hi","members":["900@lid"]}`,
+		"whatsapp_create_group":  `{"account":"work","group_name":"x","members":["900@lid"],"phone":"+447700900123"}`,
+	} {
+		if _, isErr := call(name, args); !isErr {
+			t.Errorf("%s must refuse mixed arguments", name)
+		}
+	}
+	if len(got) != n {
+		t.Fatal("bad requests must not reach the bridge")
 	}
 }

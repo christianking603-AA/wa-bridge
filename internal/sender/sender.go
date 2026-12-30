@@ -40,7 +40,13 @@ type Request struct {
 	VoiceNote       bool        `json:"voice_note,omitempty"`
 
 	// Op "files" lists the send-out folder instead of sending anything.
+	// Ops "lookup", "new_chat" and "new_group" are in newchats.go.
 	Op string `json:"op,omitempty"`
+
+	// New chats and groups (newchats.go).
+	Phone     string   `json:"phone,omitempty"`      // lookup and new_chat: full number with country code
+	GroupName string   `json:"group_name,omitempty"` // new_group
+	Members   []string `json:"members,omitempty"`    // new_group: chat ids of direct chats in the log
 }
 
 // IsFile reports whether the request sends a file.
@@ -57,6 +63,10 @@ type Result struct {
 	FileKind string `json:"file_kind,omitempty"`
 
 	Files []OutboxFile `json:"files,omitempty"` // op "files"
+
+	ChatJID string  `json:"chat_jid,omitempty"` // new_group: the group's id
+	Lookup  *Lookup `json:"lookup,omitempty"`   // op "lookup"
+	Members int     `json:"members,omitempty"`  // new_group: members added
 }
 
 // Policy holds the sending limits.
@@ -65,14 +75,24 @@ type Policy struct {
 	PerDay          int
 	MaxChars        int
 	AllowGroups     bool
-	AllowNewChats   bool
+	AllowNewChats   bool // first messages to new numbers (still needs the new chats switch)
 	DuplicateWindow time.Duration
+
+	// New chats and groups, per number. Messaging strangers and creating
+	// groups are what WhatsApp watches most closely on linked devices.
+	LookupsPerDay   int
+	NewChatsPerDay  int
+	NewGroupsPerDay int
+	MaxGroupMembers int
 }
 
-// DefaultPolicy: 10 per 10 minutes and 60 a day per number, groups allowed,
-// no first messages to numbers the log has never seen.
+// DefaultPolicy: 10 per 10 minutes and 60 a day per number, groups allowed.
+// New chats and groups: 20 lookups, 5 new chats and 2 new groups a day per
+// number, at most 20 members per new group, and only while the owner has
+// switched new chats on.
 func DefaultPolicy() Policy {
-	return Policy{Per10Min: 10, PerDay: 60, MaxChars: 4000, AllowGroups: true, AllowNewChats: false, DuplicateWindow: 10 * time.Minute}
+	return Policy{Per10Min: 10, PerDay: 60, MaxChars: 4000, AllowGroups: true, AllowNewChats: true, DuplicateWindow: 10 * time.Minute,
+		LookupsPerDay: 20, NewChatsPerDay: 5, NewGroupsPerDay: 2, MaxGroupMembers: 20}
 }
 
 // Outgoing is a checked message, ready for the transport.
@@ -97,6 +117,10 @@ type Transport interface {
 	Connected(account string) bool
 	NewMessageID(account string) (string, error)
 	Send(ctx context.Context, o Outgoing) (Sent, error)
+	// Lookup checks whether a number has WhatsApp (nothing is sent to it).
+	Lookup(ctx context.Context, account, digits string) (Lookup, error)
+	// MakeGroup creates a group and returns its chat id.
+	MakeGroup(ctx context.Context, account, name string, members []string) (string, error)
 }
 
 // Sender runs the checks and records every request in the outbox.
@@ -124,15 +148,24 @@ func (s *Sender) now() time.Time {
 func (s *Sender) Send(ctx context.Context, req Request) Result {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.send(ctx, req)
+}
 
+func (s *Sender) send(ctx context.Context, req Request) Result {
+	newChat := req.Op == logstore.OpNewChat
 	sum := sha256.Sum256([]byte(req.Text))
 	entry := logstore.OutboxEntry{
 		Account: req.Account, ChatJID: req.ChatJID, TextSHA256: hex.EncodeToString(sum[:]),
 		TextLen: utf8.RuneCountInString(req.Text), ReplyTo: req.ReplyTo, RequestedAt: s.now().Unix(),
 	}
+	if newChat {
+		entry.Op = logstore.OpNewChat
+	}
 	var file *Attachment
 	why := ""
-	if req.IsFile() {
+	if newChat && req.IsFile() {
+		why = "the first message to a new number is text only; send files once the chat exists"
+	} else if req.IsFile() {
 		file, why = s.loadFile(ctx, req)
 		if file != nil {
 			// A file and its caption together count as one message for
@@ -143,8 +176,15 @@ func (s *Sender) Send(ctx context.Context, req Request) Result {
 		}
 	}
 	name := ""
+	if why == "" && newChat {
+		name, why = s.checkNewChat(ctx, req)
+	}
 	if why == "" {
-		name, why = s.check(ctx, req, entry)
+		var n string
+		n, why = s.check(ctx, req, entry, newChat)
+		if n != "" {
+			name = n
+		}
 	}
 	if why != "" {
 		entry.Status, entry.Detail = "refused", why
@@ -152,7 +192,7 @@ func (s *Sender) Send(ctx context.Context, req Request) Result {
 		if err != nil {
 			s.logf("outbox write failed: %v", err)
 		}
-		s.logf("send %d refused: account=%s file=%v reason=%s", id, req.Account, req.IsFile(), why)
+		s.logf("send %d refused: account=%s op=%s file=%v reason=%s", id, req.Account, entry.Op, req.IsFile(), why)
 		return Result{Status: "refused", Detail: why, OutboxID: id}
 	}
 
@@ -215,6 +255,11 @@ func (s *Sender) Send(ctx context.Context, req Request) Result {
 	if _, err := s.Store.UpsertMessage(ctx, m); err != nil {
 		s.logf("send %d: sent, but logging it failed: %v", id, err)
 	}
+	if newChat && name != "" {
+		// Name the new chat now; the bridge renames it from the contact or
+		// push name as soon as WhatsApp reports one.
+		_ = s.Store.SetDirectName(ctx, req.Account, req.ChatJID, name, "lookup")
+	}
 	s.Store.Event(ctx, req.Account, "sent", fmt.Sprintf("outbox=%d msg=%s", id, msgID))
 	kind := "text"
 	if file != nil {
@@ -224,8 +269,10 @@ func (s *Sender) Send(ctx context.Context, req Request) Result {
 	return Result{Status: "sent", OutboxID: id, MsgID: msgID, SentAt: at.Unix(), ChatName: name, FileKind: entry.FileKind}
 }
 
-// check returns the chat's display name, or a reason to refuse.
-func (s *Sender) check(ctx context.Context, req Request, e logstore.OutboxEntry) (string, string) {
+// check returns the chat's display name, or a reason to refuse. newChat is
+// a first message to a number the log has never seen, already checked by
+// checkNewChat.
+func (s *Sender) check(ctx context.Context, req Request, e logstore.OutboxEntry, newChat bool) (string, string) {
 	known := false
 	for _, a := range s.Accounts {
 		if a == req.Account {
@@ -266,8 +313,11 @@ func (s *Sender) check(ctx context.Context, req Request, e logstore.OutboxEntry)
 	if err != nil {
 		return "", "could not look the chat up: " + err.Error()
 	}
-	if t == nil && !s.Policy.AllowNewChats {
-		return "", "this chat is not in the " + req.Account + " log; only chats the owner already has can be sent to"
+	if t == nil && !newChat {
+		return "", "this chat is not in the " + req.Account + " log; to write to a new number, look it up and start a new chat instead"
+	}
+	if t != nil && newChat {
+		return "", "this number is already in the " + req.Account + " chats; send an ordinary message instead"
 	}
 	name := ""
 	if t != nil {

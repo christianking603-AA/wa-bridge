@@ -5,7 +5,7 @@ The two connectors listen on loopback only:
 | Connector | Local address | Tools |
 |---|---|---|
 | WhatsApp (read) | `http://127.0.0.1:8710/mcp` | the eight read-only tools |
-| WhatsApp send | `http://127.0.0.1:8711/send` | send a text, list the send-out folder, send a file |
+| WhatsApp send | `http://127.0.0.1:8711/send` | send a text or a file, list the send-out folder, look a number up, start a chat, create a group |
 
 Claude's servers call custom connectors over the internet, so each needs an
 HTTPS address that forwards to the PC. Every request must carry its token
@@ -104,9 +104,10 @@ In Claude: Settings, Connectors, Add custom connector.
 2. **WhatsApp send**: URL `https://<your address>/send`, authentication by
    request header `Authorization: Bearer <SEND token>`.
 
-Then, in the send connector's tool settings, set `whatsapp_send_message`
-and `whatsapp_send_file` to **ask every time**. The listing tool can be
-allowed.
+Then, in the send connector's tool settings, set `whatsapp_send_message`,
+`whatsapp_send_file`, `whatsapp_start_chat` and `whatsapp_create_group` to
+**ask every time**. The listing and lookup tools send nothing to anyone and
+can be allowed.
 
 Check in a new conversation: "what's the status of my WhatsApp bridge?"
 should show your number(s) as linked and connected.

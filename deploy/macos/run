@@ -1,0 +1,15 @@
+#!/bin/bash
+# Starts one of the bridge's services once the encrypted disk image is
+# attached, with its log inside the image. Used by the LaunchDaemons:
+#   run LOGNAME COMMAND ARGS...
+# UNTESTED ON A REAL MAC.
+DATA=/var/lib/wa-bridge
+name="$1"; shift
+for i in $(seq 1 60); do
+  [[ -d "$DATA/db" ]] && break
+  sleep 10
+done
+[[ -d "$DATA/db" ]] || exit 1   # launchd starts it again later
+export WA_BRIDGE_DATA="$DATA"
+exec >>"$DATA/logs/$name.log" 2>&1
+exec "$@"

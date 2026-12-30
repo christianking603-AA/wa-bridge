@@ -106,6 +106,24 @@ func TestSendOnlyFromSenderFile(t *testing.T) {
 	if n := strings.Count(string(src), ".Upload("); n != 1 {
 		t.Fatalf("internal/sender/whatsapp.go must call Upload exactly once, found %d", n)
 	}
+	if n := strings.Count(string(src), ".CreateGroup("); n != 1 {
+		t.Fatalf("internal/sender/whatsapp.go must call CreateGroup exactly once, found %d", n)
+	}
+}
+
+// The one peer message is a history request to the owner's own phone and
+// nothing else.
+func TestPeerMessageIsHistoryRequest(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "bridge", "backfill.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(src), ".SendPeerMessage("); n != 1 {
+		t.Fatalf("internal/bridge/backfill.go must call SendPeerMessage exactly once, found %d", n)
+	}
+	if !strings.Contains(string(src), ".SendPeerMessage(sctx, a.Client.BuildHistorySyncRequest(") {
+		t.Fatal("the peer message must be built by BuildHistorySyncRequest in the same call")
+	}
 }
 
 // The allowance is narrow: one method, once, in one file. Anything else is
@@ -135,6 +153,14 @@ func TestAllowanceIsNarrow(t *testing.T) {
 		{"internal/sender/sender.go", "\tc.SendMessage(nil)\n", 1},
 		{"internal/sender/files.go", "\tc.Upload(nil)\n", 1},
 		{"internal/bridge/whatsapp.go", "\tc.SendMessage(nil)\n", 1},
+		{"internal/sender/whatsapp.go", "\tc.CreateGroup(nil)\n", 0},
+		{"internal/sender/whatsapp.go", "\tc.CreateGroup(nil)\n\tc.CreateGroup(nil)\n", 1},
+		{"internal/sender/whatsapp.go", "\tc.LeaveGroup(nil)\n\tc.UpdateGroupParticipants(nil)\n\tc.SetGroupName(nil)\n", 3},
+		{"internal/sender/newchats.go", "\tc.CreateGroup(nil)\n", 1},
+		{"internal/bridge/backfill.go", "\tc.SendPeerMessage(nil)\n", 0},
+		{"internal/bridge/backfill.go", "\tc.SendPeerMessage(nil)\n\tc.SendPeerMessage(nil)\n", 1},
+		{"internal/bridge/backfill.go", "\tc.SendMessage(nil)\n\tc.MarkRead(nil)\n", 2},
+		{"internal/bridge/bridge.go", "\tc.SendPeerMessage(nil)\n", 1},
 		{"other/internal/sender/whatsapp_extra.go", "\tc.SendMessage(nil)\n", 1},
 	}
 	for _, c := range cases {

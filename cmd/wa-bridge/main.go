@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 
 	"wabridge/internal/bridge"
+	"wabridge/internal/export"
 	"wabridge/internal/mcpserver"
 	"wabridge/internal/sender"
 	logstore "wabridge/internal/store"
@@ -55,6 +57,11 @@ Commands:
                               send connector for Claude: one tool, each message approved by the owner
   send-token                  make a new send connector token (separate from the read token)
   sending on|off|status       the sending switch (off until the owner turns it on) and the latest send requests
+  sending new-chats on|off    the second switch, for first messages to new numbers and new groups (off by default)
+  backfill on|off|status|restart
+                              ask your own phone for older history, chat by chat (off by default)
+  import-export --account NAME --chat JID FILE.zip|FILE.txt [--me "Your Name"]
+                              add a chat's "Export chat" file from the phone to the log
   swap-accounts --yes         repair a swapped pairing (personal device was really work, and back);
                               bridge must be stopped first
   media-worker [--threads 6] [--whisper DIR]
@@ -94,6 +101,10 @@ func main() {
 		err = cmdMCP(args)
 	case "mcp-token":
 		err = cmdMCPToken(args)
+	case "backfill":
+		err = cmdBackfill(args)
+	case "import-export":
+		err = cmdImportExport(args)
 	case "history-quiet":
 		err = cmdHistoryQuiet(args)
 	case "send-mcp":
@@ -147,7 +158,7 @@ func checkPrivate(dir string) error {
 		return errors.New("do not run as root; use: sudo -u wabridge wa-bridge ...")
 	}
 	if os.Getenv("WA_BRIDGE_ALLOW_ANY_USER") != "1" {
-		if u, err := user.Current(); err != nil || u.Username != "wabridge" {
+		if u, err := user.Current(); err != nil || (u.Username != "wabridge" && u.Username != "_wabridge") {
 			return errors.New("run this as the wabridge user: sudo -u wabridge wa-bridge ...")
 		}
 	}
@@ -255,6 +266,8 @@ func cmdRun(args []string) error {
 		}
 		wg.Add(1)
 		go func(a *bridge.Account) { defer wg.Done(); a.RunMedia(ctx) }(a)
+		wg.Add(1)
+		go func(a *bridge.Account) { defer wg.Done(); a.RunBackfill(ctx) }(a)
 	}
 	// Version 2: the send socket. Every check runs in sender.Send; with the
 	// switch off (the default) every request is refused.
@@ -816,19 +829,36 @@ func cmdSending(args []string) error {
 		st.Event(ctx, "", "sending-"+what, "")
 		fmt.Printf("Sending is now %s.\n", strings.ToUpper(what))
 		return nil
+	case "new-chats":
+		v := fs.Arg(1)
+		if v != "on" && v != "off" {
+			return errors.New("use: sending new-chats on, or sending new-chats off")
+		}
+		if err := st.SetNewChats(ctx, v == "on"); err != nil {
+			return err
+		}
+		st.Event(ctx, "", "new-chats-"+v, "")
+		fmt.Printf("New chats and groups are now %s (they also need sending on).\n", strings.ToUpper(v))
+		return nil
 	case "status":
 	default:
-		return errors.New("use: sending on, sending off or sending status")
+		return errors.New("use: sending on|off|status, or sending new-chats on|off")
 	}
 	on, err := st.SendingEnabled(ctx)
 	if err != nil {
 		return err
 	}
-	state := "OFF"
-	if on {
-		state = "ON"
+	nc, err := st.NewChatsEnabled(ctx)
+	if err != nil {
+		return err
 	}
-	fmt.Printf("Sending is %s.\n\nLatest send requests:\n", state)
+	onOff := func(b bool) string {
+		if b {
+			return "ON"
+		}
+		return "OFF"
+	}
+	fmt.Printf("Sending is %s. New chats and groups are %s.\n\nLatest send requests:\n", onOff(on), onOff(nc))
 	list, err := st.RecentOutbox(ctx, 15)
 	if err != nil {
 		return err
@@ -838,10 +868,190 @@ func cmdSending(args []string) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "  ID\tWHEN\tACCOUNT\tCHAT\tCHARS\tSTATUS\tDETAIL")
+	fmt.Fprintln(w, "  ID\tWHEN\tACCOUNT\tKIND\tCHAT\tCHARS\tSTATUS\tDETAIL")
 	for _, e := range list {
-		fmt.Fprintf(w, "  %d\t%s\t%s\t%s\t%d\t%s\t%s\n", e.ID, time.Unix(e.RequestedAt, 0).Format("01-02 15:04"),
-			e.Account, e.ChatJID, e.TextLen, e.Status, oneLine(e.Detail, 70))
+		kind := e.Op
+		if kind == "" {
+			kind = "message"
+			if e.FileKind != "" {
+				kind = e.FileKind
+			}
+		}
+		fmt.Fprintf(w, "  %d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", e.ID, time.Unix(e.RequestedAt, 0).Format("01-02 15:04"),
+			e.Account, kind, e.ChatJID, e.TextLen, e.Status, oneLine(e.Detail, 70))
+	}
+	return w.Flush()
+}
+
+// ---- import-export -----------------------------------------------------------
+
+func cmdImportExport(args []string) error {
+	fs := flag.NewFlagSet("import-export", flag.ExitOnError)
+	var c common
+	c.register(fs)
+	account := fs.String("account", "", "personal or work")
+	chat := fs.String("chat", "", "the chat's id (12345@lid, 120363...@g.us) or its exact name as the log shows it")
+	me := fs.String("me", "", "your own name as the export writes it, if it is not one the bridge already knows (comma-separated)")
+	order := fs.String("date-order", "", "dmy, mdy or ymd; detected from the file when left out")
+	dry := fs.Bool("dry-run", false, "read the file and say what would be added, without adding anything")
+	fs.Parse(args)
+	if err := validAccount(*account); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || *chat == "" {
+		return errors.New(`use: import-export --account NAME --chat ID_OR_NAME FILE.zip|FILE.txt|-   ("-" reads the file from standard input)`)
+	}
+	var data []byte
+	var err error
+	if fs.Arg(0) == "-" {
+		data, err = io.ReadAll(io.LimitReader(os.Stdin, 4<<30))
+	} else {
+		data, err = os.ReadFile(fs.Arg(0))
+	}
+	if err != nil {
+		return err
+	}
+	txt, files, err := export.Read(data)
+	if err != nil {
+		return err
+	}
+	lines, stats, err := export.Parse(txt, *order, time.Local)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	st, err := openStores(ctx, &c)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	jid := *chat
+	if !strings.Contains(jid, "@") {
+		list, err := st.ListChats(ctx, logstore.ChatsQuery{Accounts: []string{*account}, NameContains: jid, Limit: 50})
+		if err != nil {
+			return err
+		}
+		var exact []logstore.ChatState
+		for _, cs := range list {
+			if logstore.NormName(cs.Name) == logstore.NormName(jid) {
+				exact = append(exact, cs)
+			}
+		}
+		if len(exact) != 1 {
+			var names []string
+			for _, cs := range list {
+				names = append(names, fmt.Sprintf("%s (%s)", cs.Name, cs.ChatJID))
+			}
+			return fmt.Errorf("%d chats are named exactly %q; pass --chat with the id. Close matches: %s", len(exact), jid, strings.Join(names, "; "))
+		}
+		jid = exact[0].ChatJID
+	}
+	var mine []string
+	for _, n := range strings.Split(*me, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			mine = append(mine, n)
+		}
+	}
+	fmt.Printf("Read %d messages from %s to %s (dates read as %s).\n", len(lines),
+		stats.Oldest.Format("2006-01-02"), stats.Newest.Format("2006-01-02"), stats.DateOrder)
+	oldest, err := st.OldestRealMessage(ctx, *account, jid)
+	if err != nil {
+		return err
+	}
+	if oldest > 0 {
+		fmt.Printf("The log already has this chat from %s; only older messages are added.\n", time.Unix(oldest, 0).Format("2006-01-02 15:04"))
+	}
+	if *dry {
+		n := 0
+		for _, l := range lines {
+			if oldest == 0 || l.At.Unix() < oldest {
+				n++
+			}
+		}
+		fmt.Printf("Dry run: %d messages would be added to %s.\n", n, jid)
+		return nil
+	}
+	err = export.Import(ctx, st, lines, files, export.Options{Account: *account, ChatJID: jid, Me: mine,
+		MediaDir: c.cfg().MediaDir(), Progress: func(n int) { fmt.Printf("  %d\n", n) }}, &stats)
+	if err != nil {
+		return err
+	}
+	st.Event(ctx, *account, "export-imported", fmt.Sprintf("added=%d", stats.Added))
+	fmt.Printf("Added %d messages to %s (%d were already there, %d left out because the log already covers that period).\n",
+		stats.Added, jid, stats.AlreadyThere, stats.NewerThanLog)
+	if stats.AttachmentsKept+stats.AttachmentsGone > 0 {
+		fmt.Printf("Attachments: %d kept, %d named but not in the export (export \"with media\" to include them).\n", stats.AttachmentsKept, stats.AttachmentsGone)
+	}
+	if stats.AttachmentsKept > 0 {
+		fmt.Println("The media worker will transcribe and read the kept attachments.")
+	}
+	return nil
+}
+
+// ---- backfill ----------------------------------------------------------------
+
+func cmdBackfill(args []string) error {
+	fs := flag.NewFlagSet("backfill", flag.ExitOnError)
+	var c common
+	c.register(fs)
+	fs.Parse(args)
+	what := "status"
+	if fs.NArg() > 0 {
+		what = fs.Arg(0)
+	}
+	ctx := context.Background()
+	st, err := openStores(ctx, &c)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	switch what {
+	case "on", "off":
+		if err := st.SetBackfill(ctx, what == "on"); err != nil {
+			return err
+		}
+		st.Event(ctx, "", "backfill-"+what, "")
+		fmt.Printf("Older history backfill is now %s.\n", strings.ToUpper(what))
+		if what == "on" {
+			fmt.Println("The bridge asks your phone for older messages, one chat at a time, about 300 requests an hour per number.")
+			fmt.Println("Keep the phone online (Wi-Fi, charging). Check progress with: wa-bridge backfill status")
+		}
+		return nil
+	case "restart":
+		if err := st.ResetBackfill(ctx, ""); err != nil {
+			return err
+		}
+		fmt.Println("Every chat will be asked again from its oldest message.")
+		return nil
+	case "status":
+	default:
+		return errors.New("use: backfill on, backfill off, backfill status or backfill restart")
+	}
+	on, err := st.BackfillEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	state := "OFF"
+	if on {
+		state = "ON"
+	}
+	fmt.Printf("Older history backfill is %s.\n", state)
+	accs, err := st.Accounts(ctx)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "  ACCOUNT\tCHATS\tFINISHED\tIN PROGRESS\tREQUESTS\tOLDEST MESSAGE")
+	for _, a := range accs {
+		p, err := st.BackfillStatus(ctx, a.Name)
+		if err != nil {
+			return err
+		}
+		oldest := "none"
+		if p.OldestTS > 0 {
+			oldest = time.Unix(p.OldestTS, 0).Format("2006-01-02")
+		}
+		fmt.Fprintf(w, "  %s\t%d\t%d\t%d\t%d\t%s\n", a.Name, p.Chats, p.Done, p.Started, p.Rounds, oldest)
 	}
 	return w.Flush()
 }

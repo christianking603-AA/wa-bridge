@@ -1,0 +1,13 @@
+#!/bin/bash
+# Passphrase mode only: after a restart of the Mac, run `sudo wa-bridge-unlock`
+# and type the passphrase; the bridge's services start once it is attached.
+# UNTESTED ON A REAL MAC.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+IMG="/Library/Application Support/wa-bridge/wa-bridge.sparsebundle"
+MNT=/var/lib/wa-bridge
+if [[ ! -d "$MNT/db" ]]; then
+  read -r -s -p "Passphrase for the WhatsApp log: " KEY; echo
+  printf '%s' "$KEY" | hdiutil attach -quiet -stdinpass -nobrowse -owners on -mountpoint "$MNT" "$IMG"
+fi
+echo "Attached. The services start within a minute."

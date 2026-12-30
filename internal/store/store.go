@@ -88,7 +88,7 @@ func (s *Store) now() int64 { return s.nowFunc().Unix() }
 // SetClock replaces the clock (tests only).
 func (s *Store) SetClock(f func() time.Time) { s.nowFunc = f }
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 var schema = []string{
 	`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
@@ -121,7 +121,7 @@ var schema = []string{
 		media_sha256   TEXT,
 		media_status   TEXT,                       -- pending, saved, skipped: ..., failed: ..., imported: ...
 		source         TEXT NOT NULL,              -- live, history, imported
-		imported       INTEGER NOT NULL DEFAULT 0, -- 1 when this row also came from an earlier import import
+		imported       INTEGER NOT NULL DEFAULT 0, -- 1 when this row also came from an earlier import
 		import_label   TEXT,
 		edited_at      INTEGER,
 		revoked_at     INTEGER,
@@ -197,6 +197,18 @@ var schema = []string{
 		size    INTEGER,
 		label   TEXT,
 		PRIMARY KEY (account, path)
+	)`,
+	`CREATE TABLE IF NOT EXISTS backfill (
+		-- Older history, asked for chat by chat from the owner's own phone
+		-- (see internal/bridge/backfill.go). One row per chat once asked.
+		account          TEXT NOT NULL,
+		chat_jid         TEXT NOT NULL,
+		asked_oldest_ts  INTEGER,           -- oldest message the last request named
+		asked_at         INTEGER,
+		rounds           INTEGER NOT NULL DEFAULT 0,
+		no_progress      INTEGER NOT NULL DEFAULT 0, -- answered rounds that brought nothing older
+		done             INTEGER NOT NULL DEFAULT 0, -- the phone has nothing older
+		PRIMARY KEY (account, chat_jid)
 	)`,
 	`CREATE TABLE IF NOT EXISTS outbox (
 		-- Version 2: one row per send request, sent or refused. The text is
@@ -309,7 +321,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	// Version 4 (sending files): what kind of attachment a send request
 	// carried, its size and its hash. Never the file name or its content.
-	for _, col := range []string{"file_kind TEXT", "file_sha256 TEXT", "file_size INTEGER"} {
+	for _, col := range []string{"file_kind TEXT", "file_sha256 TEXT", "file_size INTEGER", "op TEXT"} {
 		var has int
 		name := strings.Fields(col)[0]
 		if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('outbox') WHERE name = ?`, name).Scan(&has); err != nil {

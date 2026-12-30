@@ -156,3 +156,89 @@ func (w *WhatsApp) ownJID(c *whatsmeow.Client, chat types.JID) string {
 	}
 	return ""
 }
+
+// Lookup asks WhatsApp's servers whether a phone number has WhatsApp. It is
+// a directory query: nothing reaches the number's owner, and it does not
+// start a chat. digits is the full number with country code, digits only.
+func (w *WhatsApp) Lookup(ctx context.Context, account, digits string) (Lookup, error) {
+	c := w.Clients[account]
+	if c == nil {
+		return Lookup{}, errors.New("account not running")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resp, err := c.IsOnWhatsApp(ctx, []string{digits})
+	if err != nil {
+		return Lookup{}, err
+	}
+	out := Lookup{Phone: "+" + digits}
+	for _, r := range resp {
+		if !r.IsIn {
+			continue
+		}
+		out.OnWhatsApp = true
+		out.ChatJID = r.JID.ToNonAD().String()
+		if !r.PhoneNumber.IsEmpty() {
+			out.PhoneJID = r.PhoneNumber.ToNonAD().String()
+		} else {
+			out.PhoneJID = types.NewJID(digits, types.DefaultUserServer).String()
+		}
+		if r.VerifiedName != nil && r.VerifiedName.Details != nil {
+			out.BusinessName = r.VerifiedName.Details.GetVerifiedName()
+		}
+		for _, j := range []types.JID{r.JID, r.PhoneNumber} {
+			if j.IsEmpty() || out.SavedName != "" {
+				continue
+			}
+			if ci, err := c.Store.Contacts.GetContact(ctx, j.ToNonAD()); err == nil && ci.Found {
+				out.SavedName = firstNonEmpty(ci.FullName, ci.FirstName)
+				out.PushName = ci.PushName
+			}
+		}
+		break
+	}
+	return out, nil
+}
+
+// MakeGroup creates a group with the given members (chat ids of direct
+// chats) and returns its id. This is the bridge's one CreateGroup call;
+// internal/safety allows it here and nowhere else. WhatsApp adds the owner
+// as admin and tells each member they were added.
+func (w *WhatsApp) MakeGroup(ctx context.Context, account, name string, members []string) (string, error) {
+	c := w.Clients[account]
+	if c == nil {
+		return "", errors.New("account not running")
+	}
+	var parts []types.JID
+	for _, m := range members {
+		j, err := types.ParseJID(m)
+		if err != nil {
+			return "", err
+		}
+		j = j.ToNonAD()
+		// Prefer the phone-number id where the session knows it: group
+		// creation is most reliable with those.
+		if j.Server == types.HiddenUserServer {
+			if pn, err := c.Store.LIDs.GetPNForLID(ctx, j); err == nil && !pn.IsEmpty() {
+				j = pn.ToNonAD()
+			}
+		}
+		parts = append(parts, j)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	info, err := c.CreateGroup(ctx, whatsmeow.ReqCreateGroup{Name: name, Participants: parts})
+	if err != nil {
+		return "", err
+	}
+	return info.JID.ToNonAD().String(), nil
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, x := range s {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
+}

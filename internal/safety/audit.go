@@ -40,13 +40,22 @@ var Forbidden = []string{
 	"SendNode", "sendNode",
 }
 
-// Allowed is the single exception: the one file that may transmit a message
-// and the methods it may use there, each exactly once: SendMessage (version
-// 2) and Upload (version 4, the encrypted upload of an attachment the owner
-// approved, which only works together with that one SendMessage). Every
-// other forbidden method stays forbidden in that file too, so it can never
-// mark anything read, show the owner online or typing, react, edit or delete.
-var Allowed = map[string][]string{"internal/sender/whatsapp.go": {"SendMessage", "Upload"}}
+// Allowed is the single exception: the one file that may transmit, and the
+// methods it may use there, each exactly once: SendMessage (a message the
+// owner approved), Upload (the encrypted upload of an approved file, which
+// only works together with that one SendMessage) and CreateGroup (a group
+// the owner approved). Every other forbidden method stays forbidden in that
+// file too, so it can never mark anything read, show the owner online or
+// typing, react, edit, delete, leave or change a group.
+//
+// internal/bridge/backfill.go may call SendPeerMessage once: a request to
+// the owner's own phone for older history, which never reaches a contact.
+// TestPeerMessageIsHistoryRequest checks that it only ever carries
+// BuildHistorySyncRequest.
+var Allowed = map[string][]string{
+	"internal/sender/whatsapp.go": {"SendMessage", "Upload", "CreateGroup"},
+	"internal/bridge/backfill.go": {"SendPeerMessage"},
+}
 
 // Finding is one forbidden call.
 type Finding struct {

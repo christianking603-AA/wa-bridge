@@ -30,6 +30,35 @@ func (s *Store) SetSending(ctx context.Context, on bool) error {
 	return err
 }
 
+// NewChatsEnabled reports the second switch, for starting chats with new
+// numbers and creating groups. It is off until the owner turns it on, and
+// only matters while the sending switch is on too.
+func (s *Store) NewChatsEnabled(ctx context.Context) (bool, error) {
+	var v string
+	err := s.DB.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = 'new_chats'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return v == "on", err
+}
+
+// SetNewChats flips the new chats and groups switch.
+func (s *Store) SetNewChats(ctx context.Context, on bool) error {
+	v := "off"
+	if on {
+		v = "on"
+	}
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO meta(k, v) VALUES ('new_chats', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, v)
+	return err
+}
+
+// Outbox ops besides an ordinary message (op empty).
+const (
+	OpLookup   = "lookup"    // a check whether a number is on WhatsApp (nothing sent)
+	OpNewChat  = "new_chat"  // a first message to a number the log has never seen
+	OpNewGroup = "new_group" // a group created from the bridge
+)
+
 // OutboxEntry is one send request. It never holds the message text.
 type OutboxEntry struct {
 	ID          int64  `json:"id"`
@@ -46,6 +75,7 @@ type OutboxEntry struct {
 	FileKind    string `json:"file_kind,omitempty"` // image, video, audio, voice, document; empty for text
 	FileSHA256  string `json:"-"`
 	FileSize    int64  `json:"file_size,omitempty"`
+	Op          string `json:"op,omitempty"` // empty for a message in a known chat; see the Op constants
 }
 
 // AddOutbox records a request and returns its id.
@@ -54,10 +84,10 @@ func (s *Store) AddOutbox(ctx context.Context, e OutboxEntry) (int64, error) {
 		e.RequestedAt = s.now()
 	}
 	res, err := s.DB.ExecContext(ctx, `INSERT INTO outbox(account, chat_jid, text_sha256, text_len, reply_to, msg_id, status, detail, requested_at,
-		file_kind, file_sha256, file_size)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		file_kind, file_sha256, file_size, op)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.Account, e.ChatJID, e.TextSHA256, e.TextLen, nullStr(e.ReplyTo), nullStr(e.MsgID), e.Status, nullStr(e.Detail), e.RequestedAt,
-		nullStr(e.FileKind), nullStr(e.FileSHA256), nullInt(e.FileSize))
+		nullStr(e.FileKind), nullStr(e.FileSHA256), nullInt(e.FileSize), nullStr(e.Op))
 	if err != nil {
 		return 0, err
 	}
@@ -72,6 +102,30 @@ func (s *Store) FinishOutbox(ctx context.Context, id int64, status, detail strin
 	}
 	_, err := s.DB.ExecContext(ctx, `UPDATE outbox SET status = ?, detail = ?, sent_at = ? WHERE id = ?`, status, nullStr(detail), sent, id)
 	return err
+}
+
+// SetOutboxChat records the chat a request ended up in (a new group's id).
+func (s *Store) SetOutboxChat(ctx context.Context, id int64, chat string) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE outbox SET chat_jid = ? WHERE id = ?`, chat, id)
+	return err
+}
+
+// CountOps counts requests of one op for an account since a time: lookups
+// made, or new chats and groups that went out (or may have).
+func (s *Store) CountOps(ctx context.Context, account, op string, since int64) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM outbox WHERE account = ? AND op = ? AND requested_at >= ?
+		AND status IN ('looked_up','sending','sent','failed')`, account, op, since).Scan(&n)
+	return n, err
+}
+
+// SameOpSince reports whether the same request of one op (by hash) went
+// out since a time, whatever chat it ended up in.
+func (s *Store) SameOpSince(ctx context.Context, account, op, sha string, since int64) (bool, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM outbox WHERE account = ? AND op = ? AND text_sha256 = ?
+		AND requested_at >= ? AND status IN ('sending','sent')`, account, op, sha, since).Scan(&n)
+	return n > 0, err
 }
 
 // CountSends counts requests that went out, are going out, or failed in a
@@ -97,7 +151,7 @@ func (s *Store) SameTextSince(ctx context.Context, account, chat, textSHA string
 func (s *Store) RecentOutbox(ctx context.Context, limit int) ([]OutboxEntry, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT id, account, chat_jid, text_len, coalesce(reply_to,''), coalesce(msg_id,''), status,
 		coalesce(detail,''), requested_at, coalesce(sent_at,0),
-		coalesce(file_kind,''), coalesce(file_size,0) FROM outbox ORDER BY id DESC LIMIT ?`, limit)
+		coalesce(file_kind,''), coalesce(file_size,0), coalesce(op,'') FROM outbox ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +159,7 @@ func (s *Store) RecentOutbox(ctx context.Context, limit int) ([]OutboxEntry, err
 	var out []OutboxEntry
 	for rows.Next() {
 		var e OutboxEntry
-		if err := rows.Scan(&e.ID, &e.Account, &e.ChatJID, &e.TextLen, &e.ReplyTo, &e.MsgID, &e.Status, &e.Detail, &e.RequestedAt, &e.SentAt, &e.FileKind, &e.FileSize); err != nil {
+		if err := rows.Scan(&e.ID, &e.Account, &e.ChatJID, &e.TextLen, &e.ReplyTo, &e.MsgID, &e.Status, &e.Detail, &e.RequestedAt, &e.SentAt, &e.FileKind, &e.FileSize, &e.Op); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -120,14 +174,24 @@ type SendTarget struct {
 	Names    []string // every name the chat is known by: its own name and the names its members use
 }
 
-// SendTarget looks a chat up. It returns nil when the log has no message in it.
+// SendTarget looks a chat up. It returns nil when the log has no message in
+// it (and it is not a group the bridge created).
 func (s *Store) SendTarget(ctx context.Context, account, chat string) (*SendTarget, error) {
 	t := &SendTarget{Kind: ChatKind(chat)}
 	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE account = ? AND chat_jid = ?`, account, chat).Scan(&t.Messages); err != nil {
 		return nil, err
 	}
 	if t.Messages == 0 {
-		return nil, nil
+		// A group the bridge created for the owner is known from the start,
+		// before anyone has written in it.
+		var made int
+		if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM outbox WHERE account = ? AND chat_jid = ? AND op = ? AND status = 'sent'`,
+			account, chat, OpNewGroup).Scan(&made); err != nil {
+			return nil, err
+		}
+		if made == 0 {
+			return nil, nil
+		}
 	}
 	seen := map[string]bool{}
 	add := func(n string) {

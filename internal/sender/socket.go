@@ -1,6 +1,8 @@
 package sender
 
 import (
+	logstore "wabridge/internal/store"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -67,12 +69,25 @@ func handle(ctx context.Context, conn net.Conn, s *Sender) {
 		_ = json.NewEncoder(conn).Encode(s.ListFiles())
 		return
 	}
-	if req.Op != "" {
-		_ = json.NewEncoder(conn).Encode(Result{Status: "refused", Detail: "unknown request"})
-		return
+	// A send must not be cut off half way if the caller hangs up.
+	bg := context.WithoutCancel(ctx)
+	var res Result
+	switch req.Op {
+	case "":
+		if req.Phone != "" || req.GroupName != "" || len(req.Members) > 0 {
+			res = Result{Status: "refused", Detail: "phone, group_name and members belong to new chat and group requests"}
+		} else {
+			res = s.Send(bg, req)
+		}
+	case logstore.OpLookup:
+		res = s.LookupNumber(bg, req)
+	case logstore.OpNewChat:
+		res = s.Send(bg, req)
+	case logstore.OpNewGroup:
+		res = s.NewGroup(bg, req)
+	default:
+		res = Result{Status: "refused", Detail: "unknown request"}
 	}
-	// The send itself must not be cut off half way if the caller hangs up.
-	res := s.Send(context.WithoutCancel(ctx), req)
 	_ = json.NewEncoder(conn).Encode(res)
 }
 

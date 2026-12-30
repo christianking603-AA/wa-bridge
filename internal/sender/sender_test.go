@@ -3,6 +3,7 @@ package sender
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,31 @@ type fakeTransport struct {
 	fail      error
 	sent      []Outgoing
 	n         int
+
+	directory map[string]Lookup // digits -> what WhatsApp says
+	lookups   int
+	groups    []fakeGroup
+}
+
+type fakeGroup struct {
+	Name    string
+	Members []string
+}
+
+func (f *fakeTransport) Lookup(_ context.Context, _ string, digits string) (Lookup, error) {
+	f.lookups++
+	if l, ok := f.directory[digits]; ok {
+		return l, nil
+	}
+	return Lookup{Phone: "+" + digits}, nil
+}
+
+func (f *fakeTransport) MakeGroup(_ context.Context, _ string, name string, members []string) (string, error) {
+	if f.fail != nil {
+		return "", f.fail
+	}
+	f.groups = append(f.groups, fakeGroup{name, members})
+	return fmt.Sprintf("12036300%d@g.us", len(f.groups)), nil
 }
 
 func (f *fakeTransport) Connected(string) bool { return f.connected }
